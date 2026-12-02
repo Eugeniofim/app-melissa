@@ -1677,13 +1677,42 @@ function admTourEdit(id) {
       $('#rulesList').innerHTML =
         (rules.length || ones.length)
           ? rules.map(r => `<div class="deprow"><span>${r.weekdays.map(w => t('wd')[w]).join(', ')} · <b class="mono">${r.time}</b> · ${r.from} → ${r.until}</span><button class="mini danger" data-rr="${r.id}">×</button></div>`).join('')
-            + ones.map(d => `<div class="deprow"><span>${fmtDate(d.date)} · <b class="mono">${d.time}</b> · ${d.capacity} ${t('spotsLeft')}</span><button class="mini danger" data-rd="${d.id}">×</button></div>`).join('')
+            /* Ate 02/12/2026 esta linha dizia "7 vagas" — era o TOTAL de lugares da data,
+               e a Melissa leu como vaga livre ("reservaram 4 e continua 7"). Agora a conta inteira. */
+            + ones.map(d => {
+                const res = Bookings.vendidosEm(x.id, d.date, d.time), livres = Math.max(0, d.capacity - res);
+                return `<div class="deprow"><span>${fmtDate(d.date)} · <b class="mono">${d.time}</b> · ${contaLugares(d.capacity, res, livres)}</span><button class="mini" data-rc="${d.id}">${t('depLugares')}</button><button class="mini danger" data-rd="${d.id}">×</button></div>`;
+              }).join('')
           : `<p class="empty">${t('noDates')}</p>`;
       $$('[data-rr]').forEach(b => b.onclick = () => { Cal.removeRule(b.dataset.rr); drawRules(); });
-      $$('[data-rd]').forEach(b => b.onclick = () => { Cal.removeDeparture(b.dataset.rd); drawRules(); });
+      /* tirar uma data que tem gente: avisa antes — a reserva nao some, mas fica sem data */
+      $$('[data-rd]').forEach(b => b.onclick = () => {
+        const d = DB.departures.find(z => z.id === b.dataset.rd);
+        const res = d ? Bookings.vendidosEm(x.id, d.date, d.time) : 0;
+        if (res > 0 && !confirm(t('depTirarPerg', { res, quando: fmtDate(d.date) }))) return;
+        Cal.removeDeparture(b.dataset.rd); drawRules();
+      });
+      $$('[data-rc]').forEach(b => b.onclick = () => {
+        const d = DB.departures.find(z => z.id === b.dataset.rc); if (!d) return;
+        const v = prompt(t('depLugaresPerg', { quando: fmtDate(d.date) }), d.capacity);
+        if (v == null) return;
+        const n = Math.floor(+String(v).replace(',', '.'));
+        if (!(n > 0)) return toast(t('depLugaresRuim'));
+        const res = Bookings.vendidosEm(x.id, d.date, d.time);
+        if (n < res) return toast(t('depLugaresPouco', { res }));
+        Cal.mudaLugares(d.id, n); drawRules(); toast('✓');
+      });
     }
     drawRules();
   }
+}
+
+/* "7 lugares · 4 reservados · 3 livres" — a conta inteira de uma data, com o singular certo */
+function contaLugares(cap, res, livres) {
+  const p = (n, um, varios) => n + ' ' + (n === 1 ? um : varios);
+  return LANG === 'pt'
+    ? [p(cap, 'lugar', 'lugares'), p(res, 'reservado', 'reservados'), p(livres, 'livre', 'livres')].join(' · ')
+    : [p(cap, 'seat', 'seats'), res + ' booked', livres + ' free'].join(' · ');
 }
 
 /* ---- Reservas ---- */
@@ -1788,9 +1817,9 @@ function admBookings() {
         <div class="tinfo"><b>${esc(b.name)}</b>
           <small>${esc(x ? x.name.pt : '?')} · ${fmtDate(b.date)} ${esc(b.time)} · ${b.criancas > 0
               ? esc(t('paxComKids', { a: b.pax - b.criancas, c: b.criancas }))
-              : esc(b.pax) + 'p'} · <span class="mono">${esc(b.code)}</span></small></div>
+              : esc(b.pax) + 'p'} · <span class="mono">${esc(b.code)}</span></small>${Bookings.semSaida(b) ? `<small class="semsaida">⚠ ${t('semSaidaAviso')}</small>` : ''}</div>
         <b class="mono">${eur(b.total)}</b>${pill}
-        <div class="tacts" id="ta-${esc(b.id)}">${cobrar}${act}${conf}${b.status === 'confirmed' && typeof kitBotao === 'function' ? kitBotao(b) : ''}<button class="mini danger" data-del="${esc(b.id)}" title="${t('apagarX')}" aria-label="${t('apagarX')}">×</button></div>
+        <div class="tacts" id="ta-${esc(b.id)}">${cobrar}${act}${conf}${b.status === 'confirmed' && typeof kitBotao === 'function' ? kitBotao(b) : ''}${b.status !== 'cancelled' ? `<button class="mini" data-muda="${esc(b.id)}">${t('mudarData')}</button>` : ''}<button class="mini danger" data-del="${esc(b.id)}" title="${t('apagarX')}" aria-label="${t('apagarX')}">×</button></div>
       </div>`;
     }).join('')}</div>`
     : `<div class="emptybox"><p>${t('emptyBookings')}</p></div>`}`);
@@ -1905,6 +1934,36 @@ function admBookings() {
       if (!r.linhas)  { toast(t('apagarErro'));    return admBookings(); }
       Bookings.apagarLocal(id);
       toast(t('apagarFeito'));
+      admBookings();
+    };
+  });
+  /* ---- mudar a data de uma reserva ----
+     O menu abre dentro da propria linha, como o "Recebi por" e o apagar. So
+     aparecem as saidas que existem (a data e o horario sao a chave da vaga:
+     digitando, a reserva cairia de novo num dia sem saida). */
+  $$('[data-muda]').forEach(btn => btn.onclick = () => {
+    const id = btn.dataset.muda;
+    const b = Bookings.get(id);
+    const cx = document.getElementById('ta-' + id);
+    if (!b || !cx) return;
+    const hoje = isoToday();
+    const saidas = Cal.departures(b.tourId, hoje, addDays(hoje, 730))
+      .filter(d => !(d.date === b.date && d.time === b.time));
+    if (!saidas.length) return toast(t('mudarSemSaida'));
+    cx.innerHTML = `<span class="howgot">${t('mudarTit')}</span>`
+      + `<select class="mudasel" data-msel="1">${saidas.map((d, i) =>
+          `<option value="${i}">${esc(fmtDate(d.date))} · ${esc(d.time)} · ${t('agFree', { n: Cal.seatsLeft(b.tourId, d.date, d.time, d.capacity) })}</option>`).join('')}</select>`
+      + `<button class="mini strong" data-mok="1">${t('mudarOk')}</button>`
+      + `<button class="mini ghost" data-mnao="1">${t('cancelSm')}</button>`;
+    $('[data-mnao]', cx).onclick = () => admBookings();
+    $('[data-mok]', cx).onclick = () => {
+      const d = saidas[+$('[data-msel]', cx).value]; if (!d) return;
+      const livres = Cal.seatsLeft(b.tourId, d.date, d.time, d.capacity);
+      /* pedido ainda nao pago nao ocupa vaga: so a reserva confirmada pode lotar a data */
+      if (b.status === 'confirmed' && b.pax > livres && !confirm(t('mudarLotaPerg', { n: livres, p: b.pax }))) return;
+      if (!confirm(t('mudarPerg', { nome: b.name, de: fmtDate(b.date), para: fmtDate(d.date) + ' · ' + d.time }))) return;
+      Bookings.remarcar(id, d.date, d.time);
+      toast(t('mudarFeito', { quando: fmtDate(d.date) }));
       admBookings();
     };
   });

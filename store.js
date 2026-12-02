@@ -386,6 +386,8 @@ const Cal = {
   removeRule(id) { DB.rules = DB.rules.filter(r => r.id !== id); save(); },
   addDeparture(d) { d.id = uid(); DB.departures.push(d); save(); return d; },
   removeDeparture(id) { DB.departures = DB.departures.filter(d => d.id !== id); save(); },
+  /* total de lugares de uma data avulsa (os reservados contam dentro dele) */
+  mudaLugares(id, n) { const d = DB.departures.find(x => x.id === id); n = Math.floor(+n); if (!d || !(n > 0)) return false; d.capacity = n; save(); return true; },
   addBlock(b) { b.id = uid(); DB.blocks.push(b); save(); return b; },
   removeBlock(id) { DB.blocks = DB.blocks.filter(x => x.id !== id); save(); },
   blocked(date) { return DB.blocks.some(b => date >= b.from && date <= b.until); },
@@ -630,6 +632,27 @@ const Bookings = {
   cancel(id) { const b = Bookings.get(id); if (b) { b.status = 'cancelled';
     localStorage.setItem(DB_KEY, JSON.stringify(DB));
     if (typeof cloudUpdateBooking === 'function') cloudUpdateBooking(b); } },
+  /* Mudar a data de uma reserva (02/12/2026). A Melissa trocou a saida do dia
+     22 para o dia 21: apagou uma data, abriu a outra, e a reserva ficou presa
+     no dia que ja nao existia — sem tirar vaga de lugar nenhum. A reserva
+     continua a mesma (codigo, valor, pagamentos); so mudam o dia e o horario,
+     que sao a chave da vaga. Fica anotado de onde ela veio. */
+  remarcar(id, date, time) {
+    const b = Bookings.get(id);
+    if (!b || !date || !time) return false;
+    if (b.date === date && b.time === time) return false;
+    (b.remarcada = b.remarcada || []).push({ de: b.date, hora: b.time, em: new Date().toISOString() });
+    b.date = date; b.time = time;
+    localStorage.setItem(DB_KEY, JSON.stringify(DB));
+    if (typeof cloudUpdateBooking === 'function') cloudUpdateBooking(b);
+    return true;
+  },
+  /* Reserva confirmada, de hoje em diante, num dia/horario SEM saida publicada:
+     ela nao tira vaga de ninguem. Acontece quando a data e apagada do passeio. */
+  semSaida(b) {
+    if (!b || b.status !== 'confirmed' || b.date < isoToday()) return false;
+    return !Cal.departures(b.tourId, b.date, b.date).some(d => d.time === b.time);
+  },
   /* Tira a reserva DESTE aparelho. Quem manda apagar e o app.js, e so
      depois de o banco confirmar — senao a sincronia traria de volta.
      Ver cloudDeleteBooking. */
